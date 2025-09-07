@@ -16,6 +16,7 @@ import Profile from "@/pages/Profile";
 import Analytics from "@/pages/Analytics";
 import Settings from "@/pages/Settings";
 import GmailCallback from "@/pages/GmailCallback";
+import SetuCallback from "@/pages/SetuCallback";
 import NotFound from "./pages/NotFound";
 
 const queryClient = new QueryClient();
@@ -42,6 +43,7 @@ const App = () => (
               </Route>
               {/* OAuth callback routes - outside layout */}
               <Route path="/auth/gmail/callback" element={<GmailCallback />} />
+              <Route path="/setu/callback" element={<SetuCallback />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
           </AppProvider>

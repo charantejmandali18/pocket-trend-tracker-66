@@ -31,7 +31,9 @@ import {
   RefreshCw,
   AlertTriangle,
   Plus,
-  Clock
+  X,
+  Clock,
+  Building
 } from 'lucide-react';
 import { useApp } from '@/contexts/AppContext';
 import { useToast } from '@/hooks/use-toast';
@@ -39,7 +41,8 @@ import { format } from 'date-fns';
 import { 
   getPersonalTransactions, 
   getGroupTransactions,
-  clearAllStoredData
+  clearAllStoredData,
+  addFinancialAccount
 } from '@/utils/storageService';
 import {
   getUserMappings,
@@ -49,7 +52,7 @@ import {
   type StoredGroup,
   type GroupMembership
 } from '@/utils/dataStorage';
-import { useGmailOAuth } from '@/hooks/useGmailOAuth';
+import { useSetuAA } from '@/hooks/useSetuAA';
 import CreditReportUpload from '@/components/CreditReportUpload';
 import { creditReportParser, type CreditReportAccount } from '@/services/creditReportParser';
 import { supabase } from '@/integrations/supabase/client';
@@ -73,6 +76,8 @@ const Profile = () => {
   
   const [userMappings, setUserMappings] = useState<UserMapping[]>([]);
   const [groupMemberships, setGroupMemberships] = useState<GroupMembership[]>([]);
+  const [mobileNumber, setMobileNumber] = useState('');
+  const [showAddConnection, setShowAddConnection] = useState(false);
   const [stats, setStats] = useState({
     personalTransactions: 0,
     groupTransactions: 0,
@@ -84,21 +89,21 @@ const Profile = () => {
     recentActivity: 0
   });
 
-  // Gmail OAuth integration
+  // Setu Account Aggregator integration
   const {
-    connectedEmails,
-    unprocessedAccounts,
+    consentRequests,
+    setuAccounts,
+    setuTransactions,
     isLoading,
-    isProcessingEmails,
-    connectGmail,
-    disconnectEmail,
-    syncEmails,
-    reprocessData,
-    resetSyncTime,
-    processAccount,
-    addCreditReportAccounts,
-    getDiscoveredAccounts
-  } = useGmailOAuth();
+    isProcessing,
+    initiateConsent,
+    syncData,
+    revokeConsent,
+    getStats,
+    hasActiveConsent,
+    hasAccounts,
+    hasTransactions
+  } = useSetuAA();
 
   useEffect(() => {
     if (user) {
@@ -186,10 +191,13 @@ const Profile = () => {
       const groupsOwned = userGroups.filter(g => g.owner_id === user.id).length;
       const groupsJoined = userGroups.filter(g => g.owner_id !== user.id).length;
 
+      // Get Setu AA statistics
+      const setuStats = getStats();
+
       // Get additional activity data from Supabase
-      let parsedTransactions = 0;
-      let discoveredAccounts = 0;
-      let recentActivity = 0;
+      let parsedTransactions = setuStats.totalTransactions;
+      let discoveredAccounts = setuStats.totalAccounts;
+      let recentActivity = setuStats.recentTransactions;
 
       try {
         // Get parsed transactions count
@@ -326,14 +334,44 @@ const Profile = () => {
     }
   };
 
-  // Email authentication functions
-  const connectEmail = (provider: 'gmail' | 'outlook' | 'yahoo') => {
-    if (provider === 'gmail') {
-      connectGmail();
-    } else {
+  // Account Aggregator functions
+  const connectBankAccounts = async () => {
+    if (!mobileNumber) {
       toast({
-        title: "Coming Soon",
-        description: `${provider} integration will be available soon`,
+        title: "Mobile Number Required",
+        description: "Please enter your mobile number to connect bank accounts",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    try {
+      const result = await initiateConsent(mobileNumber, 'Access financial data for expense tracking and financial management');
+      if (result) {
+        toast({
+          title: "Consent Request Initiated",
+          description: "Please approve access to your bank accounts in the new window",
+        });
+      }
+    } catch (error) {
+      console.error('Error connecting bank accounts:', error);
+      toast({
+        title: "Error",
+        description: "Failed to initiate bank account connection",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const syncBankData = async () => {
+    try {
+      await syncData();
+    } catch (error) {
+      console.error('Error syncing bank data:', error);
+      toast({
+        title: "Error",
+        description: "Failed to sync bank account data",
+        variant: "destructive",
       });
     }
   };
@@ -343,24 +381,50 @@ const Profile = () => {
     if (!user) return;
 
     try {
-      // Convert credit report accounts to the format expected by the service
-      const accountsToAdd = accounts.map(account => ({
-        bank_name: account.bankName,
-        account_type: account.accountType,
-        account_number_partial: account.accountNumber.slice(-4),
-        balance: account.balance,
-        credit_limit: account.creditLimit,
-        open_date: account.openDate,
-        confidence_score: account.confidenceScore,
-        raw_data: account.rawText
-      }));
+      // Convert credit report accounts to financial accounts directly
+      let accountsCreated = 0;
+      
+      for (const account of accounts) {
+        try {
+          const result = await addFinancialAccount(
+            user.id,
+            `${account.bankName} ${account.accountNumber.slice(-4)}`,
+            account.accountType,
+            account.balance,
+            {
+              bank_name: account.bankName,
+              credit_limit: account.creditLimit,
+              account_number_partial: account.accountNumber.slice(-4),
+              data_source: 'credit_report',
+              metadata: {
+                open_date: account.openDate,
+                confidence_score: account.confidenceScore,
+                raw_data: account.rawText
+              }
+            }
+          );
+          
+          if (result) {
+            accountsCreated++;
+          }
+        } catch (error) {
+          console.error(`Error creating account for ${account.bankName}:`, error);
+        }
+      }
 
-      await addCreditReportAccounts(accountsToAdd);
+      toast({
+        title: "Credit Report Processed",
+        description: `Created ${accountsCreated} accounts from credit report`,
+      });
+
+      // Refresh the profile data
+      await fetchProfileData();
+      
     } catch (error) {
       console.error('Error handling credit report accounts:', error);
       toast({
         title: "Error",
-        description: "Failed to add credit report accounts",
+        description: "Failed to process credit report accounts",
         variant: "destructive",
       });
     }
@@ -486,213 +550,264 @@ const Profile = () => {
               </div>
               <div className="text-center p-4 bg-orange-50 dark:bg-orange-900/20 rounded-lg">
                 <div className="text-2xl font-bold text-orange-600">{stats.parsedTransactions}</div>
-                <div className="text-xs text-orange-600">Email Transactions</div>
+                <div className="text-xs text-orange-600">AA Transactions</div>
               </div>
               <div className="text-center p-4 bg-teal-50 dark:bg-teal-900/20 rounded-lg">
                 <div className="text-2xl font-bold text-teal-600">{stats.discoveredAccounts}</div>
-                <div className="text-xs text-teal-600">Discovered Accounts</div>
+                <div className="text-xs text-teal-600">Connected Accounts</div>
               </div>
               <div className="text-center p-4 bg-rose-50 dark:bg-rose-900/20 rounded-lg">
                 <div className="text-2xl font-bold text-rose-600">{stats.recentActivity}</div>
                 <div className="text-xs text-rose-600">Recent Activity (7d)</div>
               </div>
               <div className="text-center p-4 bg-gray-50 dark:bg-gray-800 rounded-lg">
-                <div className="text-2xl font-bold text-gray-600">{userMappings.length}</div>
-                <div className="text-xs text-gray-600">Email Mappings</div>
+                <div className="text-2xl font-bold text-gray-600">{consentRequests.length}</div>
+                <div className="text-xs text-gray-600">Consent Requests</div>
               </div>
             </div>
           </CardContent>
         </Card>
       </div>
 
-      <Tabs defaultValue="email-auth" className="space-y-4">
+      <Tabs defaultValue="account-aggregator" className="space-y-4">
         <TabsList>
-          <TabsTrigger value="email-auth">Email Integration</TabsTrigger>
-          <TabsTrigger value="unprocessed">Unprocessed Accounts</TabsTrigger>
+          <TabsTrigger value="account-aggregator">Bank Accounts</TabsTrigger>
+          <TabsTrigger value="setu-data">AA Data</TabsTrigger>
           <TabsTrigger value="credit-report">Import Credit Report</TabsTrigger>
           <TabsTrigger value="groups">My Groups</TabsTrigger>
-          <TabsTrigger value="mappings">Email Mappings</TabsTrigger>
           <TabsTrigger value="data">Data Management</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="email-auth" className="space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Connected Email Accounts */}
+        <TabsContent value="account-aggregator" className="space-y-4">
+          <div className="grid grid-cols-1 gap-6">
+            {/* Account Aggregator Status */}
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center">
-                  <Inbox className="h-5 w-5 mr-2" />
-                  Connected Email Accounts ({connectedEmails.length})
+                  <Shield className="h-5 w-5 mr-2" />
+                  Account Aggregator Status
                 </CardTitle>
                 <p className="text-sm text-gray-500">
-                  Manage your connected email accounts for automatic transaction processing
-                </p>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                {connectedEmails.length > 0 ? (
-                  connectedEmails.map((email) => (
-                    <div key={email.id} className="p-4 border rounded-lg">
-                      <div className="flex items-center justify-between mb-3">
-                        <div className="flex items-center space-x-3">
-                          <div className={`w-10 h-10 rounded-full flex items-center justify-center ${
-                            email.provider === 'gmail' ? 'bg-red-100 text-red-600' :
-                            email.provider === 'outlook' ? 'bg-blue-100 text-blue-600' :
-                            'bg-purple-100 text-purple-600'
-                          }`}>
-                            <Mail className="h-5 w-5" />
-                          </div>
-                          <div>
-                            <div className="font-medium">{email.email}</div>
-                            <div className="text-sm text-gray-500 capitalize">
-                              {email.provider} • Connected {safeFormatDate(email.created_at, 'MMM dd')}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <Badge variant={email.status === 'connected' ? 'default' : 'secondary'}>
-                            {email.status}
-                          </Badge>
-                          <Button 
-                            size="sm" 
-                            variant="ghost"
-                            onClick={() => disconnectEmail(email.id)}
-                          >
-                            <Unlink className="h-4 w-4" />
-                          </Button>
-                        </div>
-                      </div>
-                      
-                      <div className="grid grid-cols-3 gap-4 text-sm">
-                        <div>
-                          <div className="text-gray-500">Last Sync</div>
-                          <div className="font-medium">
-                            {safeFormatDate(email.last_sync, 'MMM dd, HH:mm')}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-gray-500">Transactions</div>
-                          <div className="font-medium">{email.transactions_processed}</div>
-                        </div>
-                        <div>
-                          <div className="text-gray-500">Accounts Found</div>
-                          <div className="font-medium">{email.accounts_discovered}</div>
-                        </div>
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div className="text-center text-gray-500 py-8">
-                    <Mail className="h-12 w-12 mx-auto mb-4 text-gray-300" />
-                    <p className="text-lg font-medium">No email accounts connected</p>
-                    <p className="text-sm">Connect your email to start automatic transaction processing</p>
-                  </div>
-                )}
-
-                <div className="flex space-x-2 pt-4 border-t">
-                  <Button 
-                    onClick={syncEmails} 
-                    disabled={isProcessingEmails || connectedEmails.length === 0}
-                    className="flex-1"
-                  >
-                    {isProcessingEmails ? (
-                      <RefreshCw className="h-4 w-4 mr-2 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-4 w-4 mr-2" />
-                    )}
-                    Sync Emails
-                  </Button>
-                  <Button 
-                    onClick={reprocessData} 
-                    disabled={isProcessingEmails}
-                    variant="outline"
-                  >
-                    <RefreshCw className="h-4 w-4 mr-2" />
-                    Reprocess
-                  </Button>
-                  <Button 
-                    onClick={resetSyncTime} 
-                    disabled={isProcessingEmails}
-                    variant="outline"
-                    size="sm"
-                  >
-                    <Clock className="h-4 w-4 mr-1" />
-                    Reset Sync
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* Add New Email Connection */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center">
-                  <Plus className="h-5 w-5 mr-2" />
-                  Connect New Email Account
-                </CardTitle>
-                <p className="text-sm text-gray-500">
-                  Add email accounts to automatically process transaction notifications
+                  Secure, RBI-regulated access to your financial data
                 </p>
               </CardHeader>
               <CardContent className="space-y-4">
                 <Alert>
-                  <AlertTriangle className="h-4 w-4" />
+                  <Shield className="h-4 w-4" />
                   <AlertDescription>
-                    We only read transaction-related emails and never access personal messages. All data is encrypted and stored securely.
+                    Account Aggregator framework ensures secure access to your financial data with your explicit consent. Data is fetched directly from banks with end-to-end encryption.
                   </AlertDescription>
                 </Alert>
 
-                <div className="space-y-3">
-                  <Button 
-                    onClick={() => connectEmail('gmail')} 
-                    variant="outline" 
-                    className="w-full h-16 flex items-center justify-center space-x-3"
-                  >
-                    <div className="w-8 h-8 bg-red-100 text-red-600 rounded-full flex items-center justify-center">
-                      <Mail className="h-4 w-4" />
+                {/* Connection Summary */}
+                {hasActiveConsent ? (
+                  <div className="p-4 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg">
+                    <div className="flex items-center space-x-3 mb-3">
+                      <CheckCircle className="h-5 w-5 text-green-600" />
+                      <div>
+                        <div className="font-medium text-green-800 dark:text-green-200">
+                          Account Aggregator Connected
+                        </div>
+                        <div className="text-sm text-green-600 dark:text-green-300">
+                          {getStats().totalAccounts} accounts connected, {getStats().totalTransactions} transactions synced
+                        </div>
+                      </div>
                     </div>
-                    <div className="text-left">
-                      <div className="font-medium">Connect Gmail</div>
-                      <div className="text-sm text-gray-500">Most popular email service</div>
+                    
+                    <div className="grid grid-cols-3 gap-4 text-sm">
+                      <div>
+                        <div className="text-green-600">Active Consents</div>
+                        <div className="font-medium text-green-800">{getStats().activeConsents}</div>
+                      </div>
+                      <div>
+                        <div className="text-green-600">Total Accounts</div>
+                        <div className="font-medium text-green-800">{getStats().totalAccounts}</div>
+                      </div>
+                      <div>
+                        <div className="text-green-600">Recent Activity</div>
+                        <div className="font-medium text-green-800">{getStats().recentTransactions}</div>
+                      </div>
                     </div>
-                  </Button>
+                  </div>
+                ) : (
+                  <div className="text-center py-6 border-2 border-dashed border-gray-300 dark:border-gray-700 rounded-lg">
+                    <Shield className="h-12 w-12 mx-auto mb-3 text-gray-400" />
+                    <h3 className="font-medium text-gray-900 dark:text-gray-100 mb-1">
+                      No Account Aggregator Connections
+                    </h3>
+                    <p className="text-gray-500 text-sm mb-4">
+                      Connect your bank accounts securely through RBI-regulated Account Aggregator framework
+                    </p>
+                  </div>
+                )}
 
-                  <Button 
-                    onClick={() => connectEmail('outlook')} 
-                    variant="outline" 
-                    className="w-full h-16 flex items-center justify-center space-x-3"
+                {/* Manual Sync Button */}
+                <div className="pt-4 border-t">
+                  <Button
+                    onClick={syncData}
+                    disabled={isProcessing}
+                    variant="outline"
+                    className="w-full mb-4"
                   >
-                    <div className="w-8 h-8 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center">
-                      <Mail className="h-4 w-4" />
-                    </div>
-                    <div className="text-left">
-                      <div className="font-medium">Connect Outlook</div>
-                      <div className="text-sm text-gray-500">Microsoft email service</div>
-                    </div>
+                    <RefreshCw className={`h-4 w-4 mr-2 ${isProcessing ? 'animate-spin' : ''}`} />
+                    {isProcessing ? 'Syncing...' : 'Sync Bank Data'}
                   </Button>
+                  <p className="text-xs text-gray-500 mb-4">
+                    Use this if you've already given consent but don't see your accounts
+                  </p>
+                </div>
 
-                  <Button 
-                    onClick={() => connectEmail('yahoo')} 
-                    variant="outline" 
-                    className="w-full h-16 flex items-center justify-center space-x-3"
-                  >
-                    <div className="w-8 h-8 bg-purple-100 text-purple-600 rounded-full flex items-center justify-center">
-                      <Mail className="h-4 w-4" />
+                {/* Account Aggregator Management */}
+                <div className="pt-4 border-t space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="font-medium">Account Aggregator Connections</h4>
+                    {!showAddConnection ? (
+                      <Button
+                        onClick={() => setShowAddConnection(true)}
+                        disabled={isProcessing}
+                        variant="outline"
+                        size="sm"
+                      >
+                        <Plus className="h-4 w-4 mr-2" />
+                        Add Connection
+                      </Button>
+                    ) : (
+                      <Button
+                        onClick={() => {
+                          setShowAddConnection(false);
+                          setMobileNumber('');
+                        }}
+                        variant="ghost"
+                        size="sm"
+                      >
+                        <X className="h-4 w-4 mr-2" />
+                        Cancel
+                      </Button>
+                    )}
+                  </div>
+
+                  {/* Add Connection Form */}
+                  {showAddConnection && (
+                    <div className="p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg space-y-4">
+                      <h5 className="font-medium text-blue-900 dark:text-blue-100">Add New Account Aggregator Connection</h5>
+                      <div>
+                        <Label htmlFor="mobile-new">Mobile Number</Label>
+                        <Input
+                          id="mobile-new"
+                          type="tel"
+                          placeholder="Enter your mobile number (e.g., 9999999999)"
+                          value={mobileNumber}
+                          onChange={(e) => setMobileNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                          className="mt-1"
+                        />
+                        <p className="text-xs text-gray-500 mt-1">This will be used as your Virtual User Address (VUA)</p>
+                      </div>
+                      
+                      <div className="flex gap-2">
+                        <Button 
+                          onClick={async () => {
+                            if (!mobileNumber || mobileNumber.length !== 10) {
+                              toast({
+                                title: "Invalid Mobile Number",
+                                description: "Please enter a valid 10-digit mobile number",
+                                variant: "destructive",
+                              });
+                              return;
+                            }
+                            await connectBankAccounts();
+                            setShowAddConnection(false);
+                            setMobileNumber('');
+                          }} 
+                          disabled={isProcessing || !mobileNumber || mobileNumber.length !== 10}
+                          className="flex-1"
+                        >
+                          <Shield className="h-4 w-4 mr-2" />
+                          {isProcessing ? 'Connecting...' : 'Connect Bank Accounts'}
+                        </Button>
+                      </div>
                     </div>
-                    <div className="text-left">
-                      <div className="font-medium">Connect Yahoo Mail</div>
-                      <div className="text-sm text-gray-500">Yahoo email service</div>
+                  )}
+
+                  {/* First Time Connection */}
+                  {!hasActiveConsent && !showAddConnection && (consentRequests?.filter(c => c.status === 'ACTIVE').length === 0) && (
+                    <div className="text-center py-4">
+                      <Button 
+                        onClick={() => setShowAddConnection(true)}
+                        className="bg-blue-600 hover:bg-blue-700"
+                        size="lg"
+                      >
+                        <Shield className="h-4 w-4 mr-2" />
+                        Connect Your First Bank Account
+                      </Button>
+                      <p className="text-xs text-gray-500 mt-2">
+                        Secure, RBI-regulated access to your financial data
+                      </p>
                     </div>
-                  </Button>
+                  )}
+
+                  {/* List of active consents only */}
+                  {consentRequests && consentRequests.filter(consent => consent.status === 'ACTIVE').length > 0 ? (
+                    <div className="space-y-3">
+                      {consentRequests.filter(consent => consent.status === 'ACTIVE').map((consent) => (
+                        <div key={consent.id} className="flex items-center justify-between p-3 bg-gray-50 dark:bg-gray-800 rounded-lg">
+                          <div className="flex-1">
+                            <div className="flex items-center space-x-2">
+                              <div className="w-2 h-2 rounded-full bg-green-500" />
+                              <span className="font-medium">
+                                AA Connection {consent.consent_id?.slice(0, 8)}...
+                              </span>
+                              <span className="text-xs px-2 py-1 rounded bg-green-100 text-green-800">
+                                ACTIVE
+                              </span>
+                            </div>
+                            <div className="text-sm text-gray-500 mt-1">
+                              Created: {new Date(consent.created_at).toLocaleDateString()}
+                              {consent.expires_at && (
+                                <span> • Expires: {new Date(consent.expires_at).toLocaleDateString()}</span>
+                              )}
+                            </div>
+                            {/* Show associated accounts count */}
+                            {setuAccounts && (
+                              <div className="text-sm text-gray-500 mt-1">
+                                {setuAccounts.filter(acc => acc.consent_id === consent.consent_id).length} accounts connected
+                              </div>
+                            )}
+                          </div>
+                          
+                          <Button
+                            onClick={async () => {
+                              if (window.confirm('Are you sure you want to revoke this consent? This will disconnect all associated bank accounts.')) {
+                                await revokeConsent(consent.consent_id!);
+                              }
+                            }}
+                            disabled={isProcessing}
+                            variant="outline"
+                            size="sm"
+                            className="text-red-600 hover:text-red-700 hover:bg-red-50"
+                          >
+                            <X className="h-4 w-4 mr-1" />
+                            Revoke
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-center py-6 text-gray-500">
+                      <Shield className="h-8 w-8 mx-auto mb-2 opacity-50" />
+                      <p>No Account Aggregator connections yet</p>
+                      <p className="text-sm">Connect your first bank account to get started</p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="pt-4 border-t">
-                  <h4 className="font-medium mb-2">What we can process:</h4>
+                  <h4 className="font-medium mb-2">What we can access:</h4>
                   <ul className="text-sm text-gray-600 space-y-1">
-                    <li>• Bank transaction notifications</li>
-                    <li>• Credit card statements and alerts</li>
-                    <li>• UPI payment confirmations</li>
-                    <li>• EMI and loan payment receipts</li>
-                    <li>• Investment transaction confirmations</li>
+                    <li>• Savings and current account balances</li>
+                    <li>• Credit card statements and balances</li>
+                    <li>• Transaction history and details</li>
+                    <li>• Fixed deposits and investments</li>
+                    <li>• Loan account information</li>
                   </ul>
                 </div>
               </CardContent>
@@ -700,84 +815,124 @@ const Profile = () => {
           </div>
         </TabsContent>
 
-        <TabsContent value="unprocessed" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center">
-                <AlertTriangle className="h-5 w-5 mr-2" />
-                Unprocessed Accounts ({unprocessedAccounts.length})
-              </CardTitle>
-              <p className="text-sm text-gray-500">
-                These accounts were discovered from your emails and credit reports but need manual review before adding
-              </p>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-4">
-                {unprocessedAccounts.length > 0 ? (
-                  unprocessedAccounts.map((account) => (
-                    <div key={account.id} className="p-4 border rounded-lg">
-                      <div className="flex items-center justify-between mb-3">
-                        <div>
-                          <div className="font-medium">{account.bank_name} ****{account.account_number_partial}</div>
-                          <div className="text-sm text-gray-500">
-                            Discovered from {account.email || 'Unknown'} • {safeFormatDate(account.created_at, 'MMM dd, yyyy')}
+        <TabsContent value="setu-data" className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Consent Requests */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center">
+                  <Shield className="h-5 w-5 mr-2" />
+                  Consent Requests ({consentRequests.length})
+                </CardTitle>
+                <p className="text-sm text-gray-500">
+                  Manage your account aggregator consent requests
+                </p>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-4">
+                  {consentRequests.length > 0 ? (
+                    consentRequests.map((consent) => (
+                      <div key={consent.id} className="p-4 border rounded-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <div>
+                            <div className="font-medium">Consent Request</div>
+                            <div className="text-sm text-gray-500">
+                              Created {safeFormatDate(consent.created_at, 'MMM dd, yyyy HH:mm')}
+                            </div>
+                          </div>
+                          <Badge variant={
+                            consent.status === 'ACTIVE' ? 'default' : 
+                            consent.status === 'PENDING' ? 'secondary' :
+                            consent.status === 'EXPIRED' ? 'destructive' : 'outline'
+                          }>
+                            {consent.status}
+                          </Badge>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-4 mb-4 text-sm">
+                          <div>
+                            <div className="text-gray-500">Consent ID</div>
+                            <div className="font-medium font-mono">
+                              {consent.consent_id ? `${consent.consent_id.slice(0, 12)}...` : 'Pending'}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-gray-500">Expires</div>
+                            <div className="font-medium">
+                              {safeFormatDate(consent.expires_at, 'MMM dd, yyyy')}
+                            </div>
                           </div>
                         </div>
-                        <Badge variant="outline">
-                          {Math.round(account.confidence_score * 100)}% confidence
-                        </Badge>
-                      </div>
 
-                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4 text-sm">
-                        <div>
-                          <div className="text-gray-500">Bank</div>
-                          <div className="font-medium">{account.bank_name}</div>
-                        </div>
-                        <div>
-                          <div className="text-gray-500">Type</div>
-                          <div className="font-medium capitalize">{account.account_type}</div>
-                        </div>
-                        <div>
-                          <div className="text-gray-500">Balance</div>
-                          <div className="font-medium">₹{account.current_balance?.toLocaleString() || 'Unknown'}</div>
-                        </div>
-                        <div>
-                          <div className="text-gray-500">Status</div>
-                          <div className="font-medium text-yellow-600">Needs Review</div>
-                        </div>
+                        {consent.status === 'PENDING' && (
+                          <Alert>
+                            <AlertCircle className="h-4 w-4" />
+                            <AlertDescription>
+                              This consent request is pending approval. Please complete the consent process.
+                            </AlertDescription>
+                          </Alert>
+                        )}
                       </div>
-
-                      <div className="flex space-x-2">
-                        <Button 
-                          size="sm" 
-                          onClick={() => processAccount(account.id, 'approve')}
-                          className="flex-1"
-                        >
-                          <CheckCircle className="h-4 w-4 mr-2" />
-                          Add Account
-                        </Button>
-                        <Button 
-                          size="sm" 
-                          variant="outline" 
-                          onClick={() => processAccount(account.id, 'reject')}
-                          className="flex-1"
-                        >
-                          <AlertCircle className="h-4 w-4 mr-2" />
-                          Reject
-                        </Button>
-                      </div>
+                    ))
+                  ) : (
+                    <div className="text-center text-gray-500 py-8">
+                      <Shield className="h-12 w-12 mx-auto mb-4 text-gray-300" />
+                      <p className="text-lg font-medium">No consent requests</p>
+                      <p className="text-sm">Connect your bank accounts to see consent requests</p>
                     </div>
-                  ))
-                ) : (
-                  <div className="text-center text-gray-500 py-8">
-                    <CheckCircle className="h-12 w-12 mx-auto mb-4 text-green-300" />
-                    <p className="text-lg font-medium">All caught up!</p>
-                    <p className="text-sm">No unprocessed accounts found</p>
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Recent Transactions */}
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center">
+                  <Activity className="h-5 w-5 mr-2" />
+                  Recent Transactions ({setuTransactions.slice(0, 5).length})
+                </CardTitle>
+                <p className="text-sm text-gray-500">
+                  Latest transactions from your connected accounts
+                </p>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-4">
+                  {hasTransactions ? (
+                    setuTransactions.slice(0, 5).map((txn) => (
+                      <div key={txn.id} className="p-3 border rounded-lg">
+                        <div className="flex items-center justify-between mb-2">
+                          <div className="flex items-center space-x-2">
+                            <div className={`w-2 h-2 rounded-full ${
+                              txn.transaction_type === 'CREDIT' ? 'bg-green-500' : 'bg-red-500'
+                            }`} />
+                            <span className="text-sm font-medium">
+                              {txn.description || 'Transaction'}
+                            </span>
+                          </div>
+                          <div className={`text-sm font-medium ${
+                            txn.transaction_type === 'CREDIT' ? 'text-green-600' : 'text-red-600'
+                          }`}>
+                            {txn.transaction_type === 'CREDIT' ? '+' : '-'}₹{txn.amount.toLocaleString()}
+                          </div>
+                        </div>
+                        <div className="flex justify-between text-xs text-gray-500">
+                          <span>{safeFormatDate(txn.transaction_timestamp, 'MMM dd, HH:mm')}</span>
+                          <span className="font-mono">****{txn.account_id.slice(-4)}</span>
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="text-center text-gray-500 py-8">
+                      <Activity className="h-12 w-12 mx-auto mb-4 text-gray-300" />
+                      <p className="text-lg font-medium">No transactions</p>
+                      <p className="text-sm">Sync your accounts to see transaction history</p>
+                    </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
         </TabsContent>
 
         <TabsContent value="credit-report" className="space-y-4">
@@ -861,53 +1016,6 @@ const Profile = () => {
           </Card>
         </TabsContent>
 
-        <TabsContent value="mappings" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>Email Mappings ({userMappings.length})</CardTitle>
-              <p className="text-sm text-gray-500">
-                These are email addresses mapped to user IDs for imported transactions
-              </p>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-3">
-                {userMappings.length > 0 ? (
-                  userMappings.map((mapping) => (
-                    <div key={mapping.user_id} className="flex items-center justify-between p-3 border rounded-lg">
-                      <div className="flex items-center space-x-3">
-                        <div className="w-8 h-8 bg-gray-200 dark:bg-gray-700 rounded-full flex items-center justify-center">
-                          <User className="h-4 w-4 text-gray-600" />
-                        </div>
-                        <div>
-                          <div className="font-medium">{mapping.name || mapping.email.split('@')[0]}</div>
-                          <div className="text-sm text-gray-500">{mapping.email}</div>
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-xs text-gray-400 font-mono">
-                          {mapping.user_id.slice(0, 16)}...
-                        </div>
-                        <Button 
-                          size="sm" 
-                          variant="ghost"
-                          onClick={() => copyToClipboard(mapping.user_id, 'User ID')}
-                        >
-                          <Copy className="h-3 w-3" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div className="text-center text-gray-500 py-8">
-                    <Mail className="h-12 w-12 mx-auto mb-4 text-gray-300" />
-                    <p className="text-lg font-medium">No email mappings</p>
-                    <p className="text-sm">Import group data to create email mappings</p>
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
 
         <TabsContent value="data" className="space-y-4">
           <Card>
@@ -962,8 +1070,8 @@ const Profile = () => {
                     <span className="ml-2 font-medium">{userGroups.length}</span>
                   </div>
                   <div>
-                    <span className="text-gray-500">Email Mappings:</span>
-                    <span className="ml-2 font-medium">{userMappings.length}</span>
+                    <span className="text-gray-500">AA Accounts:</span>
+                    <span className="ml-2 font-medium">{setuAccounts.length}</span>
                   </div>
                 </div>
               </div>

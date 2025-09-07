@@ -1,6 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument } from 'pdf-lib';
-import type { UnprocessedAccount } from '@/services/gmailOAuth';
+// Removed dependency on gmailOAuth - credit report functionality is now standalone
 import { CreditBureauParserFactory } from './creditBureauParsers/CreditBureauParserFactory';
 import type { CreditAccount } from './creditBureauParsers/BaseCreditBureauParser';
 

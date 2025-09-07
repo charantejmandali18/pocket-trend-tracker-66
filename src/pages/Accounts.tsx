@@ -35,6 +35,7 @@ import { useToast } from '@/hooks/use-toast';
 import { format } from 'date-fns';
 import { getStoredTransactions } from '@/utils/storageService';
 import { supabase } from '@/integrations/supabase/client';
+import { useSetuAA } from '@/hooks/useSetuAA';
 
 // Account type definition based on Supabase accounts table constraint
 interface Account {
@@ -50,6 +51,8 @@ interface Account {
   is_active: boolean;
   created_at: string;
   updated_at: string;
+  data_source?: string; // To identify AA accounts
+  external_id?: string; // AA account identifier
 }
 
 // UI Account type for form display
@@ -65,6 +68,7 @@ const Accounts = () => {
   
   const { user, isPersonalMode, currentGroup, userGroups, dataVersion, refreshData } = useApp();
   const { toast } = useToast();
+  const { setuAccounts, hasAccounts: hasAAAccounts } = useSetuAA();
   
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [showAddAccount, setShowAddAccount] = useState(false);
@@ -81,7 +85,23 @@ const Accounts = () => {
 
   useEffect(() => {
     fetchAccounts();
-  }, [user, isPersonalMode, currentGroup, dataVersion]);
+  }, [user, isPersonalMode, currentGroup, dataVersion, setuAccounts]);
+
+  // Helper function to map Setu account types to database account types
+  const mapSetuAccountTypeToDbType = (setuType: string): Account['account_type'] => {
+    const typeMap: Record<string, Account['account_type']> = {
+      'savings': 'bank',
+      'checking': 'bank',
+      'current': 'bank',
+      'credit_card': 'credit_card',
+      'investment': 'investment',
+      'loan': 'other',
+      'term_deposit': 'investment',
+      'recurring_deposit': 'investment'
+    };
+    
+    return typeMap[setuType.toLowerCase()] || 'bank';
+  };
 
   const fetchAccounts = async () => {
     if (!user) return;
@@ -111,8 +131,37 @@ const Accounts = () => {
         throw error;
       }
       
-      console.log('Fetched accounts:', data?.length || 0);
-      setAccounts((data || []) as Account[]);
+      console.log('Fetched regular accounts:', data?.length || 0);
+      
+      // Merge regular accounts with AA accounts
+      const regularAccounts = (data || []) as Account[];
+      
+      // Convert AA accounts to regular account format if in personal mode
+      let allAccounts = regularAccounts;
+      if (isPersonalMode && setuAccounts?.length > 0) {
+        console.log('Converting AA accounts:', setuAccounts.length);
+        const aaAccounts: Account[] = setuAccounts.map((aaAccount) => ({
+          id: `aa_${aaAccount.id}`,
+          user_id: user.id,
+          group_id: null,
+          name: aaAccount.account_name || `${aaAccount.bank_name} Account`,
+          account_type: mapSetuAccountTypeToDbType(aaAccount.account_type),
+          bank_name: aaAccount.bank_name,
+          account_number_masked: aaAccount.masked_account_number,
+          balance: aaAccount.current_balance || 0,
+          currency: aaAccount.currency || 'INR',
+          is_active: aaAccount.status === 'ACTIVE',
+          created_at: aaAccount.created_at,
+          updated_at: aaAccount.updated_at,
+          data_source: 'account_aggregator',
+          external_id: aaAccount.id
+        }));
+        
+        allAccounts = [...regularAccounts, ...aaAccounts];
+        console.log('Total accounts (regular + AA):', allAccounts.length);
+      }
+      
+      setAccounts(allAccounts);
     } catch (error) {
       console.error('Error fetching accounts:', error);
       toast({
@@ -234,6 +283,16 @@ const Accounts = () => {
   };
 
   const handleDeleteAccount = async (accountId: string) => {
+    // Prevent deletion of AA accounts
+    if (accountId.startsWith('aa_')) {
+      toast({
+        title: "Cannot Delete",
+        description: "Account Aggregator accounts are managed through the Profile page",
+        variant: "destructive",
+      });
+      return;
+    }
+
     try {
       const { error } = await supabase
         .from('accounts')
@@ -588,6 +647,11 @@ const Accounts = () => {
                               <Badge variant="outline">
                                 {accountTypes.find(t => t.db_value === account.account_type)?.label}
                               </Badge>
+                              {account.data_source === 'account_aggregator' && (
+                                <Badge variant="secondary" className="bg-blue-100 text-blue-800 text-xs">
+                                  Account Aggregator
+                                </Badge>
+                              )}
                             </div>
                             <div className="text-sm text-gray-500 space-x-4">
                               {account.bank_name && (
@@ -623,20 +687,28 @@ const Accounts = () => {
                             </div>
                           </div>
                           <div className="flex space-x-1">
-                            <Button 
-                              size="sm" 
-                              variant="ghost"
-                              onClick={() => setEditingAccount(account)}
-                            >
-                              <Edit2 className="h-4 w-4" />
-                            </Button>
-                            <Button 
-                              size="sm" 
-                              variant="ghost"
-                              onClick={() => handleDeleteAccount(account.id)}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
+                            {account.data_source !== 'account_aggregator' ? (
+                              <>
+                                <Button 
+                                  size="sm" 
+                                  variant="ghost"
+                                  onClick={() => setEditingAccount(account)}
+                                >
+                                  <Edit2 className="h-4 w-4" />
+                                </Button>
+                                <Button 
+                                  size="sm" 
+                                  variant="ghost"
+                                  onClick={() => handleDeleteAccount(account.id)}
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </Button>
+                              </>
+                            ) : (
+                              <div className="text-xs text-gray-500 px-2">
+                                Managed via Account Aggregator
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>
